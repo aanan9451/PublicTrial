@@ -24,13 +24,13 @@ struct PairingCode {
     }
 
     /// Only home-network addresses are accepted, so a poster or a link cannot send a scan to the internet.
-    private static func isLocal(_ host: String) -> Bool {
+    static func isLocal(_ host: String) -> Bool {
         let n = host.split(separator: ".").compactMap { Int($0) }
         guard n.count == 4, n.allSatisfy({ $0 >= 0 && $0 <= 255 }) else { return false }
         return n[0] == 10 || (n[0] == 192 && n[1] == 168) || (n[0] == 172 && n[1] >= 16 && n[1] <= 31)
     }
 
-    private static func base64URL(_ s: String) -> Data? {
+    static func base64URL(_ s: String) -> Data? {
         var t = s.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         while t.count % 4 != 0 { t += "=" }
         return Data(base64Encoded: t)
@@ -79,25 +79,36 @@ enum Uploader {
 
 struct SendToPCView: View {
     let file: URL
+    var scanID: String? = nil
     @Environment(\.dismiss) private var dismiss
-    @State private var status = "On the PC press Get from iPhone, then point the camera at the code."
-    @State private var sending = false
+    @ObservedObject private var store = PCStore.shared
+    @State private var status = ""
+    @State private var sendingTo: String?
     @State private var finished = false
+    @State private var useQR = false
+    @State private var qrSending = false
+    @State private var addPC = false
 
     var body: some View {
         NavigationView {
             VStack(spacing: 14) {
                 if finished {
                     Image(systemName: "checkmark.circle.fill").font(.system(size: 72)).foregroundColor(.green)
-                } else if sending {
-                    ProgressView().scaleEffect(1.6).padding(40)
+                    Text(status).multilineTextAlignment(.center).font(.callout)
+                } else if useQR {
+                    if qrSending {
+                        ProgressView().scaleEffect(1.6).padding(40)
+                    } else {
+                        QRScanner { handleQR($0) }.clipShape(RoundedRectangle(cornerRadius: 14))
+                    }
+                    Text(status.isEmpty ? "On the PC press Get from iPhone, then Send one scan, and point the camera at the code." : status)
+                        .multilineTextAlignment(.center).font(.callout)
+                    Button("Back to my PCs") { useQR = false; status = "" }
                 } else {
-                    QRScanner { handle($0) }
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                    pcList
                 }
-                Text(status).multilineTextAlignment(.center).font(.callout)
             }
-            .padding()
+            .padding(finished || useQR ? 16 : 0)
             .navigationTitle("Send to PC")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -105,25 +116,76 @@ struct SendToPCView: View {
             }
         }
         .navigationViewStyle(.stack)
+        .sheet(isPresented: $addPC) { AddPCView() }
     }
 
-    private func handle(_ text: String) {
-        guard !sending, !finished else { return }
+    private var pcList: some View {
+        List {
+            Section(header: Text("My PCs")) {
+                if store.pcs.isEmpty {
+                    Text("No PC is paired yet. Pair once and sending takes one tap after that.")
+                        .foregroundColor(.secondary).font(.callout)
+                }
+                ForEach(store.pcs) { pc in
+                    Button { send(to: pc) } label: {
+                        HStack {
+                            Image(systemName: "desktopcomputer")
+                            VStack(alignment: .leading) {
+                                Text(pc.name).font(.headline)
+                                Text("\(pc.host)").font(.caption).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            if sendingTo == pc.id { ProgressView() } else { Image(systemName: "paperplane.fill") }
+                        }
+                    }
+                    .disabled(sendingTo != nil)
+                }
+            }
+            Section {
+                Button("Pair a new PC (once)") { addPC = true }
+                Button("Send one scan with a code, no pairing") { useQR = true; status = "" }
+            }
+            if !status.isEmpty {
+                Section { Text(status).font(.callout).foregroundColor(.orange) }
+            }
+        }
+    }
+
+    private func send(to pc: PairedPC) {
+        sendingTo = pc.id
+        status = ""
+        Task {
+            do {
+                try await PCUploader.send(file: file, to: pc)
+                if let id = scanID { ScanStorage.markSent(id) }
+                await MainActor.run { PCStore.shared.markSent(pc.id) }
+                finished = true
+                status = "Sent to \(pc.name). It is now open in SiteScan on the PC."
+            } catch {
+                status = error.localizedDescription
+            }
+            sendingTo = nil
+        }
+    }
+
+    private func handleQR(_ text: String) {
+        guard !qrSending, !finished else { return }
         guard let code = PairingCode.parse(text) else {
-            status = "That is not the SiteScan code. On the PC press Get from iPhone."
+            status = "That is not a one-scan code. On the PC press Get from iPhone, then Send one scan."
             return
         }
-        sending = true
+        qrSending = true
         status = "Encrypting and sending…"
         Task {
             do {
                 try await Uploader.send(code: code, file: file)
+                if let id = scanID { ScanStorage.markSent(id) }
                 finished = true
                 status = "Sent. It is now open on your PC."
             } catch {
                 status = error.localizedDescription
             }
-            sending = false
+            qrSending = false
         }
     }
 }

@@ -8,7 +8,14 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     let view = ARSCNView(frame: .zero)
     let supported = ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification)
 
+    enum Phase { case idle, recording, paused }
+
     // UI state
+    @Published var phase: Phase = .idle
+    @Published var kind: CaptureKind = .room
+    @Published var seconds = 0
+    @Published var reviewScan: ScanSummary?
+    private var timer: Timer?
     @Published var mode: ScanMode = .scan {
         didSet { if mode != oldValue { cancelInProgress() } }
     }
@@ -78,6 +85,7 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func resetScan() {
+        stopTimer()
         generation += 1
         pending.removeAll()
         busy = false
@@ -108,12 +116,13 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func collect(_ anchors: [ARAnchor]) {
+        guard phase == .recording else { return }
         for case let a as ARMeshAnchor in anchors { pending[a.identifier] = a }
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let now = frame.timestamp
-        guard !busy, !pending.isEmpty, now - lastPass > 0.3 else { return }
+        guard phase == .recording, !busy, !pending.isEmpty, now - lastPass > 0.3 else { return }
         lastPass = now
         runPass(frame: frame)
     }
@@ -310,26 +319,64 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
         currentNodes.append(node)
     }
 
-    // MARK: Saving
+    // MARK: Recording
 
-    func saveAndShare() {
-        guard !saving else { return }
+    func record() {
+        guard supported, phase == .idle else { return }
+        resetScan()
+        seconds = 0
+        phase = .recording
+        startTimer()
+    }
+
+    func pauseRecording() {
+        guard phase == .recording else { return }
+        phase = .paused
+        stopTimer()
+    }
+
+    func resumeRecording() {
+        guard phase == .paused else { return }
+        phase = .recording
+        startTimer()
+    }
+
+    private func startTimer() {
+        stopTimer()
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.seconds += 1
+        }
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    /// Stop: write the scan to the library, then open the review screen.
+    func stopAndSave() {
+        guard !saving, phase != .idle else { return }
         guard triangleCount > 0 else {
             show("Nothing scanned yet. Walk around first.")
             return
         }
+        phase = .paused
+        stopTimer()
         saving = true
         let thumbnail = view.snapshot()
-        let lengthsCopy = lengths
-        let areasCopy = areas
-        processor.export(lengths: lengthsCopy, areas: areasCopy, thumbnail: thumbnail) { [weak self] result in
+        let kindName = kind.rawValue
+        processor.export(lengths: lengths, areas: areas, thumbnail: thumbnail) { [weak self] result in
             guard let self = self else { return }
             self.saving = false
             switch result {
             case .success(let export):
-                self.shareItems = export.files
-                self.showShare = true
-                self.show("Saved. To measure on your PC: Library, open the scan, tap the PC icon.")
+                var s = export.summary
+                s.kind = kindName
+                s.name = kindName + " " + s.date.formatted(date: .abbreviated, time: .shortened)
+                ScanStorage.write(s)
+                self.phase = .idle
+                self.pause()
+                self.reviewScan = s
             case .failure(let error):
                 self.show("Save failed: \(error.localizedDescription)")
             }

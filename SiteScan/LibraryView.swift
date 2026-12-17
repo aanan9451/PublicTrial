@@ -5,50 +5,111 @@ import simd
 // MARK: Library
 
 struct LibraryView: View {
-    @Environment(\.dismiss) private var dismiss
     @State private var scans: [ScanSummary] = ScanStorage.loadAll()
+    @State private var search = ""
+    @State private var filter = 0            // 0 all, 1 not sent, 2 sent
+    @State private var sendFor: ScanSummary?
+    @State private var renameFor: ScanSummary?
+
+    private var shown: [ScanSummary] {
+        scans.filter { s in
+            switch filter {
+            case 1: if s.sentCount > 0 { return false }
+            case 2: if s.sentCount == 0 { return false }
+            default: break
+            }
+            return search.isEmpty || s.title.localizedCaseInsensitiveContains(search)
+        }
+    }
 
     var body: some View {
         NavigationView {
-            Group {
-                if scans.isEmpty {
-                    Text("No saved scans yet.\nScan a room and press Save.")
+            VStack(spacing: 0) {
+                Picker("Filter", selection: $filter) {
+                    Text("All").tag(0)
+                    Text("Not sent").tag(1)
+                    Text("Sent").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal).padding(.vertical, 8)
+
+                if shown.isEmpty {
+                    Spacer()
+                    Text(scans.isEmpty ? "No saved scans yet.\nRecord a room or an object on the Scan tab." : "Nothing matches.")
                         .multilineTextAlignment(.center)
                         .foregroundColor(.secondary)
+                    Spacer()
                 } else {
                     List {
-                        ForEach(scans) { scan in
-                            NavigationLink(destination: ViewerView(summary: scan)) {
-                                row(scan)
-                            }
+                        ForEach(shown) { scan in
+                            NavigationLink(destination: ViewerView(summary: scan)) { row(scan) }
+                                .contextMenu {
+                                    Button { renameFor = scan } label: { Label("Rename", systemImage: "pencil") }
+                                    Button { sendFor = scan } label: { Label("Send to PC", systemImage: "paperplane") }
+                                    Button(role: .destructive) { remove(scan) } label: { Label("Delete", systemImage: "trash") }
+                                }
                         }
-                        .onDelete(perform: delete)
+                        .onDelete { offsets in
+                            let list = shown
+                            for i in offsets { remove(list[i]) }
+                        }
                     }
+                    .listStyle(.plain)
                 }
             }
-            .navigationTitle("Scans")
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Done") { dismiss() }
-                }
-            }
+            .navigationTitle("Library")
+            .searchable(text: $search, prompt: "Search scans")
         }
         .navigationViewStyle(.stack)
         .onAppear { scans = ScanStorage.loadAll() }
+        .onReceive(NotificationCenter.default.publisher(for: .scansChanged)) { _ in
+            scans = ScanStorage.loadAll()
+        }
+        .sheet(item: $sendFor) { s in
+            if let f = try? ScanStorage.folder(for: s.id) {
+                SendToPCView(file: f.appendingPathComponent("scan.ply"), scanID: s.id)
+            }
+        }
+        .sheet(item: $renameFor) { s in
+            RenameSheet(scan: s)
+        }
+    }
+
+    private func remove(_ s: ScanSummary) {
+        ScanStorage.delete(s)
+        scans.removeAll { $0.id == s.id }
     }
 
     private func row(_ s: ScanSummary) -> some View {
         HStack(spacing: 12) {
             thumbnail(s)
-                .frame(width: 64, height: 64)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .frame(width: 72, height: 72)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
             VStack(alignment: .leading, spacing: 3) {
-                Text(s.date.formatted(date: .abbreviated, time: .shortened)).font(.headline)
-                Text(String(format: "%.1f m2  |  %.1f x %.1f m", s.floorArea, s.width, s.depth))
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
+                Text(s.title).font(.headline).lineLimit(1)
+                Text(String(format: "%@  |  %.1f x %.1f x %.1f m", s.kind ?? "Room", s.width, s.depth, s.height))
+                    .font(.footnote).foregroundColor(.secondary)
+                Text(s.date.formatted(date: .abbreviated, time: .shortened))
+                    .font(.caption).foregroundColor(.secondary)
+                HStack(spacing: 6) {
+                    chip(s.sentCount > 0 ? "Sent to PC \(s.sentCount)x" : "Not sent",
+                         color: s.sentCount > 0 ? .green : .gray)
+                    if !s.lengths.isEmpty { chip("\(s.lengths.count) measured", color: .orange) }
+                }
             }
+            Spacer()
+            Button { sendFor = s } label: { Image(systemName: "paperplane.fill") }
+                .buttonStyle(.borderless)
         }
+        .padding(.vertical, 2)
+    }
+
+    private func chip(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(color.opacity(0.22), in: Capsule())
+            .foregroundColor(color)
     }
 
     @ViewBuilder
@@ -61,13 +122,7 @@ struct LibraryView: View {
                 .overlay(Image(systemName: "cube"))
         }
     }
-
-    private func delete(at offsets: IndexSet) {
-        for i in offsets { ScanStorage.delete(scans[i]) }
-        scans.remove(atOffsets: offsets)
-    }
 }
-
 // MARK: Viewer
 
 final class ViewerModel: ObservableObject {
@@ -176,7 +231,7 @@ struct ViewerView: View {
             }
             .padding()
         }
-        .navigationTitle(summary.date.formatted(date: .abbreviated, time: .shortened))
+        .navigationTitle(summary.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
@@ -189,7 +244,7 @@ struct ViewerView: View {
         }
         .sheet(isPresented: $showShare) { ShareSheet(items: shareFiles) }
         .sheet(isPresented: $showSend) {
-            if let f = folder { SendToPCView(file: f.appendingPathComponent("scan.ply")) }
+            if let f = folder { SendToPCView(file: f.appendingPathComponent("scan.ply"), scanID: summary.id) }
         }
         .sheet(isPresented: $showPlan) { PlanView(url: planURL) }
         .onAppear { model.load(summary) }
@@ -229,5 +284,38 @@ struct PlanView: View {
                 }
             }
         }
+    }
+}
+
+struct RenameSheet: View {
+    let scan: ScanSummary
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+
+    init(scan: ScanSummary) {
+        self.scan = scan
+        _name = State(initialValue: scan.title)
+    }
+
+    var body: some View {
+        NavigationView {
+            Form {
+                TextField("Name", text: $name)
+            }
+            .navigationTitle("Rename scan")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Save") {
+                        var s = ScanStorage.load(id: scan.id) ?? scan
+                        s.name = name.trimmingCharacters(in: .whitespaces)
+                        ScanStorage.write(s)
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
     }
 }

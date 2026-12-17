@@ -10,6 +10,16 @@ enum ScanMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum CaptureKind: String, CaseIterable, Identifiable {
+    case room = "Room"
+    case object = "Object"
+    var id: String { rawValue }
+}
+
+extension Notification.Name {
+    static let scansChanged = Notification.Name("SiteScanScansChanged")
+}
+
 enum DisplayStyle: String, CaseIterable, Identifiable {
     case colour = "Colour"
     case surfaces = "Surfaces"
@@ -58,6 +68,17 @@ struct ScanSummary: Codable, Identifiable {
     var ceilingHeight: Float?
     var lengths: [Float]
     var areas: [Float]
+    // Added in build 1. Optional, so scans saved by older builds still open.
+    var name: String? = nil
+    var kind: String? = nil
+    var sent: Int? = nil
+    var lastSent: Date? = nil
+
+    var title: String {
+        if let n = name, !n.trimmingCharacters(in: .whitespaces).isEmpty { return n }
+        return date.formatted(date: .abbreviated, time: .shortened)
+    }
+    var sentCount: Int { sent ?? 0 }
 }
 
 enum ScanStorage {
@@ -85,27 +106,50 @@ enum ScanStorage {
         return try root().appendingPathComponent(id, isDirectory: true)
     }
 
+    static func load(id: String) -> ScanSummary? {
+        guard isValid(id: id), let folder = try? folder(for: id),
+              let data = try? Data(contentsOf: folder.appendingPathComponent("summary.json")) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard var summary = try? decoder.decode(ScanSummary.self, from: data) else { return nil }
+        summary.id = id   // never trust the id stored inside the file
+        return summary
+    }
+
     static func loadAll() -> [ScanSummary] {
         guard let base = try? root(),
               let items = try? FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)
         else { return [] }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
         var result: [ScanSummary] = []
         for folder in items {
-            let name = folder.lastPathComponent
-            guard isValid(id: name),
-                  let data = try? Data(contentsOf: folder.appendingPathComponent("summary.json")),
-                  var summary = try? decoder.decode(ScanSummary.self, from: data) else { continue }
-            summary.id = name   // never trust the id stored inside the file
-            result.append(summary)
+            if let s = load(id: folder.lastPathComponent) { result.append(s) }
         }
         return result.sorted { $0.date > $1.date }
+    }
+
+    /// Writes summary.json again (name, notes, send count).
+    static func write(_ s: ScanSummary) {
+        guard let url = try? folder(for: s.id) else { return }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(s) {
+            try? data.write(to: url.appendingPathComponent("summary.json"), options: .atomic)
+        }
+        NotificationCenter.default.post(name: .scansChanged, object: nil)
+    }
+
+    static func markSent(_ id: String) {
+        guard var s = load(id: id) else { return }
+        s.sent = (s.sent ?? 0) + 1
+        s.lastSent = Date()
+        write(s)
     }
 
     static func delete(_ summary: ScanSummary) {
         guard let url = try? folder(for: summary.id) else { return }
         try? FileManager.default.removeItem(at: url)
+        NotificationCenter.default.post(name: .scansChanged, object: nil)
     }
 }
 
