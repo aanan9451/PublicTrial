@@ -1,0 +1,81 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project SiteScan.xcodeproj \
+            -scheme SiteScan \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log
+
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/SiteScan.app Payload/
+          zip -qry SiteScan.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SiteScan-ipa
+          path: SiteScan.ipa
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: build.log
+
+      - name: Publish IPA to the ipa branch
+        if: github.event_name == 'push'
+        run: |
+          mkdir -p /tmp/out
+          cp SiteScan.ipa /tmp/out/SiteScan.ipa
+          git config user.name "github-actions"
+          git config user.email "actions@users.noreply.github.com"
+          git checkout --orphan ipa
+          git rm -rfq . || true
+          cp /tmp/out/SiteScan.ipa ./SiteScan.ipa
+          git add SiteScan.ipa
+          git commit -qm "SiteScan.ipa build ${GITHUB_SHA}"
+          git push -f origin ipa
+
+      - name: Publish build log to the buildlog branch on failure
+        if: failure() && github.event_name == 'push'
+        run: |
+          mkdir -p /tmp/out
+          tail -n 400 build.log > /tmp/out/build.log || echo "no build log" > /tmp/out/build.log
+          git config user.name "github-actions"
+          git config user.email "actions@users.noreply.github.com"
+          git checkout --orphan buildlog
+          git rm -rfq . || true
+          cp /tmp/out/build.log ./build.log
+          git add build.log
+          git commit -qm "build log ${GITHUB_SHA}"
+          git push -f origin buildlog

@@ -1,0 +1,45 @@
+name: SiteScan
+options:
+  bundleIdPrefix: com.aanan
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: ""
+targets:
+  SiteScan:
+    type: application
+    platform: iOS
+    sources:
+      - SiteScan
+    info:
+      path: SiteScan/Info.plist
+      properties:
+        CFBundleDisplayName: SiteScan
+        NSCameraUsageDescription: SiteScan uses the camera and LiDAR sensor to scan rooms and measure distances, and to read the code shown on your PC. Nothing leaves your phone unless you send or share a scan.
+        NSLocalNetworkUsageDescription: SiteScan sends a scan you choose to your own PC on the same Wi-Fi.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen: {}
+        UIRequiredDeviceCapabilities:
+          - arkit
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.aanan.sitescan
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: "NO"
