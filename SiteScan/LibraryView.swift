@@ -205,6 +205,7 @@ struct ViewerView: View {
     @State private var showPlan = false
     @State private var showShare = false
     @State private var showSend = false
+    @State private var showClean = false
 
     private var folder: URL? { try? ScanStorage.folder(for: summary.id) }
     private var planURL: URL? { folder?.appendingPathComponent("plan.png") }
@@ -215,7 +216,7 @@ struct ViewerView: View {
 
     private var shareFiles: [URL] {
         guard let f = folder else { return [] }
-        let names = ["scan.ply", "scan.obj", "scan.usdz", "plan.png", "summary.txt"]
+        let names = ["scan.ply", "scan.obj", "scan.xyz", "scan.usdz", "plan.png", "summary.txt"]
         return names.map { f.appendingPathComponent($0) }
             .filter { FileManager.default.fileExists(atPath: $0.path) }
     }
@@ -238,6 +239,7 @@ struct ViewerView: View {
                 if hasPlan {
                     Button { showPlan = true } label: { Image(systemName: "map") }
                 }
+                Button { showClean = true } label: { Image(systemName: "crop") }
                 Button { showSend = true } label: { Image(systemName: "desktopcomputer") }
                 Button { showShare = true } label: { Image(systemName: "square.and.arrow.up") }
             }
@@ -247,6 +249,7 @@ struct ViewerView: View {
             if let f = folder { SendToPCView(file: f.appendingPathComponent("scan.ply"), scanID: summary.id) }
         }
         .sheet(isPresented: $showPlan) { PlanView(url: planURL) }
+        .sheet(isPresented: $showClean) { CleanupView(summary: summary, onDone: { model.load(summary) }) }
         .onAppear { model.load(summary) }
     }
 

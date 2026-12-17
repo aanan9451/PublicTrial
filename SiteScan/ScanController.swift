@@ -199,7 +199,13 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
             addLine(from: a, to: b)
             if mode == .length {
                 let d = simd_distance(a, b)
-                addLabel(String(format: "%.2f m", d), at: (a + b) / 2)
+                // Typical LiDAR error: a few mm, plus a share of the length, plus more the further away you stand.
+                var away: Float = 1
+                if let cam = view.pointOfView?.simdWorldPosition {
+                    away = (simd_distance(cam, a) + simd_distance(cam, b)) / 2
+                }
+                let err = 0.005 + 0.005 * d + 0.004 * away
+                addLabel(String(format: "%.3f m +/- %.3f", d, err), at: (a + b) / 2)
                 lengths.append(d)
                 finishInProgress()
                 return

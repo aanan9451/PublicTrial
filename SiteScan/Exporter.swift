@@ -80,6 +80,11 @@ enum Exporter {
         try writeOBJ(positions: positions, colors: colors, faces: faces, to: objURL)
         files.append(objURL)
 
+        // 5b. XYZ point cloud (opens in CloudCompare and MeshLab)
+        let xyzURL = folder.appendingPathComponent("scan.xyz")
+        try writeXYZ(positions: positions, colors: colors, to: xyzURL)
+        files.append(xyzURL)
+
         // 6. USDZ (best effort; skipped for very large scans to avoid running out of memory)
         if faces.count / 3 <= 400_000,
            let geometry = GeometryBuilder.colour(positions: positions, colors: colors, faces: faces) {
@@ -185,6 +190,19 @@ enum Exporter {
 
     private static func byte(_ v: Float) -> UInt8 {
         UInt8(max(0, min(255, (v * 255).rounded())))
+    }
+
+    // MARK: XYZ
+
+    static func writeXYZ(positions: [SIMD3<Float>], colors: [SIMD4<Float>], to url: URL) throws {
+        var text = ""
+        text.reserveCapacity(positions.count * 32)
+        for i in 0..<positions.count {
+            let p = positions[i]
+            let c = colors[i]
+            text += "\(p.x) \(p.y) \(p.z) \(byte(c.x)) \(byte(c.y)) \(byte(c.z))\n"
+        }
+        try text.write(to: url, atomically: true, encoding: .utf8)
     }
 
     // MARK: OBJ
