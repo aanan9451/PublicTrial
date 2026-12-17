@@ -88,6 +88,8 @@ enum Exporter {
         // 5c. Photo texture (best effort: the scan is still fine without it)
         try? Texturer.build(positions: positions, colors: colors, faces: faces, frames: frames, folder: folder)
 
+        try? DensePoints.build(frames: frames, folder: folder)
+
         // 6. USDZ (best effort; skipped for very large scans to avoid running out of memory)
         if faces.count / 3 <= 400_000,
            let geometry = GeometryBuilder.colour(positions: positions, colors: colors, faces: faces) {

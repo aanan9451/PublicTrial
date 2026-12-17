@@ -131,6 +131,8 @@ final class ViewerModel: ObservableObject {
     @Published var error: String?
 
     @Published var textured = false
+    @Published var hasPoints = false
+    @Published var points = true      // show the dense points when there are some
 
     func toggleFlip() {
         let d = UserDefaults.standard
@@ -141,6 +143,24 @@ final class ViewerModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let folder = try ScanStorage.folder(for: summary.id)
+                let dense = DensePoints.read(DensePoints.url(folder))
+                let wantPoints = self.points
+                DispatchQueue.main.async { self.hasPoints = dense != nil }
+                if wantPoints, let d = dense, let node = DensePoints.node(d) {
+                    var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+                    var hi = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+                    for p in d {
+                        lo = simd_min(lo, SIMD3<Float>(p.x, p.y, p.z))
+                        hi = simd_max(hi, SIMD3<Float>(p.x, p.y, p.z))
+                    }
+                    let scene = ViewerModel.makeScene(content: node, lo: lo, hi: hi)
+                    DispatchQueue.main.async {
+                        self.scene = scene
+                        self.textured = false
+                        self.loading = false
+                    }
+                    return
+                }
                 if let node = Texturer.load(folder: folder) {
                     var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
                     var hi = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
@@ -246,7 +266,7 @@ struct ViewerView: View {
 
     private var shareFiles: [URL] {
         guard let f = folder else { return [] }
-        let names = ["scan.ply", "scan.obj", "scan.xyz", "scan.usdz", "plan.png", "summary.txt"]
+        let names = ["scan.ply", "dense.ply", "scan.obj", "scan.xyz", "scan.usdz", "plan.png", "summary.txt"]
         return names.map { f.appendingPathComponent($0) }
             .filter { FileManager.default.fileExists(atPath: $0.path) }
     }
@@ -268,6 +288,9 @@ struct ViewerView: View {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 if hasPlan {
                     Button { showPlan = true } label: { Image(systemName: "map") }
+                }
+                if model.hasPoints {
+                    Button { model.points.toggle(); model.load(summary) } label: { Image(systemName: model.points ? "cube" : "circle.grid.3x3") }
                 }
                 if model.textured {
                     Button { model.toggleFlip(); model.load(summary) } label: { Image(systemName: "arrow.up.arrow.down") }

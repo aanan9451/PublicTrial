@@ -12,15 +12,16 @@ final class KeyFrame {
     let width: Int, height: Int
     let jpeg: Data
     let depth: [Float]
+    let conf: [UInt8]
     let dw: Int, dh: Int
 
     init(transform: simd_float4x4, fx: Float, fy: Float, cx: Float, cy: Float, width: Int, height: Int,
-         jpeg: Data, depth: [Float], dw: Int, dh: Int) {
+         jpeg: Data, depth: [Float], conf: [UInt8], dw: Int, dh: Int) {
         self.transform = transform
         self.fx = fx; self.fy = fy; self.cx = cx; self.cy = cy
         self.width = width; self.height = height
         self.jpeg = jpeg
-        self.depth = depth; self.dw = dw; self.dh = dh
+        self.depth = depth; self.conf = conf; self.dw = dw; self.dh = dh
     }
 }
 
@@ -74,6 +75,7 @@ final class KeyFrameStore {
         let transform = frame.camera.transform
 
         var depth: [Float] = []
+        var conf: [UInt8] = []
         var dw = 0, dh = 0
         if let d = frame.sceneDepth?.depthMap {
             CVPixelBufferLockBaseAddress(d, .readOnly)
@@ -88,6 +90,19 @@ final class KeyFrameStore {
                 }
             }
             CVPixelBufferUnlockBaseAddress(d, .readOnly)
+            if let c = frame.sceneDepth?.confidenceMap {
+                CVPixelBufferLockBaseAddress(c, .readOnly)
+                if CVPixelBufferGetWidth(c) == dw, CVPixelBufferGetHeight(c) == dh,
+                   let base = CVPixelBufferGetBaseAddress(c) {
+                    let rb = CVPixelBufferGetBytesPerRow(c)
+                    conf.reserveCapacity(dw * dh)
+                    for y in 0..<dh {
+                        let row = base.advanced(by: y * rb).assumingMemoryBound(to: UInt8.self)
+                        for x in 0..<dw { conf.append(row[x]) }
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(c, .readOnly)
+            }
         }
 
         queue.async { [weak self] in
@@ -107,7 +122,7 @@ final class KeyFrameStore {
             let kf = KeyFrame(transform: transform,
                               fx: k.columns.0.x * f, fy: k.columns.1.y * f,
                               cx: k.columns.2.x * f, cy: k.columns.2.y * f,
-                              width: w, height: h, jpeg: jpeg, depth: depth, dw: dw, dh: dh)
+                              width: w, height: h, jpeg: jpeg, depth: depth, conf: conf, dw: dw, dh: dh)
             self.lock.lock()
             self.frames.append(kf)
             self.lock.unlock()
@@ -270,5 +285,112 @@ enum Texturer {
     static func remove(from folder: URL) {
         try? FileManager.default.removeItem(at: folder.appendingPathComponent("textured.scn"))
         try? FileManager.default.removeItem(at: folder.appendingPathComponent("tex"))
+    }
+}
+
+/// Dense coloured points from the LiDAR depth of every key frame (a few millimetres apart).
+enum DensePoints {
+    struct Point {
+        var x: Float, y: Float, z: Float
+        var r: UInt8, g: UInt8, b: UInt8, a: UInt8
+    }
+
+    static let maxPoints = 2_500_000
+    static let voxel: Float = 0.006
+
+    static func url(_ folder: URL) -> URL { folder.appendingPathComponent("dense.ply") }
+
+    static func build(frames: [KeyFrame], folder: URL) throws {
+        var points: [Point] = []
+        var seen = Set<Int64>()
+        for f in frames where f.dw > 0 && f.depth.count == f.dw * f.dh {
+            if points.count >= maxPoints { break }
+            guard let bitmap = decode(f.jpeg, width: f.width, height: f.height) else { continue }
+            for y in 0..<f.dh {
+                for x in 0..<f.dw {
+                    let i = y * f.dw + x
+                    let z = f.depth[i]
+                    if !(z > 0.2 && z < 3.5) { continue }
+                    if f.conf.count == f.depth.count && f.conf[i] < 1 { continue }
+                    let u = (Float(x) + 0.5) / Float(f.dw) * Float(f.width)
+                    let v = (Float(y) + 0.5) / Float(f.dh) * Float(f.height)
+                    let cam = SIMD4<Float>((u - f.cx) / f.fx * z, -(v - f.cy) / f.fy * z, -z, 1)
+                    let w = f.transform * cam
+                    let key = (Int64(floor(w.x / voxel)) &* 73_856_093) ^ (Int64(floor(w.y / voxel)) &* 19_349_663)
+                        ^ (Int64(floor(w.z / voxel)) &* 83_492_791)
+                    if !seen.insert(key).inserted { continue }
+                    let px = min(f.width - 1, max(0, Int(u))), py = min(f.height - 1, max(0, Int(v)))
+                    let o = (py * f.width + px) * 4
+                    points.append(Point(x: w.x, y: w.y, z: w.z, r: bitmap[o], g: bitmap[o + 1], b: bitmap[o + 2], a: 255))
+                    if points.count >= maxPoints { break }
+                }
+                if points.count >= maxPoints { break }
+            }
+        }
+        guard points.count > 1000 else { return }
+        try write(points, to: url(folder))
+    }
+
+    private static func decode(_ jpeg: Data, width: Int, height: Int) -> [UInt8]? {
+        guard let src = CGImageSourceCreateWithData(jpeg as CFData, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, nil), img.width == width, img.height == height,
+              let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let base = ctx.data else { return nil }
+        return Array(UnsafeBufferPointer(start: base.assumingMemoryBound(to: UInt8.self), count: width * height * 4))
+    }
+
+    static func write(_ pts: [Point], to url: URL) throws {
+        var data = Data("ply\nformat binary_little_endian 1.0\ncomment SiteScan dense points, metres Y up\nelement vertex \(pts.count)\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar alpha\nend_header\n".utf8)
+        pts.withUnsafeBufferPointer { data.append(Data(buffer: $0)) }
+        try data.write(to: url, options: .atomic)
+    }
+
+    static func read(_ url: URL) -> [Point]? {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              let marker = "end_header\n".data(using: .utf8),
+              let range = data.range(of: marker, options: [], in: 0..<min(data.count, 1024)),
+              let header = String(data: data.subdata(in: 0..<range.upperBound), encoding: .utf8) else { return nil }
+        var n = 0
+        for line in header.split(separator: "\n") {
+            let p = line.split(separator: " ")
+            if p.count == 3, p[0] == "element", p[1] == "vertex" { n = Int(p[2]) ?? 0 }
+        }
+        let start = range.upperBound
+        guard n > 0, n <= 5_000_000, data.count >= start + n * 16 else { return nil }
+        var out = [Point](repeating: Point(x: 0, y: 0, z: 0, r: 0, g: 0, b: 0, a: 255), count: n)
+        data.withUnsafeBytes { raw in
+            out.withUnsafeMutableBytes { dst in
+                memcpy(dst.baseAddress!, raw.baseAddress! + start, n * 16)
+            }
+        }
+        return out
+    }
+
+    /// Scene node showing the points (round-ish dots that grow a little when you zoom in).
+    static func node(_ pts: [Point]) -> SCNNode? {
+        guard !pts.isEmpty else { return nil }
+        let pos = pts.map { SIMD3<Float>($0.x, $0.y, $0.z) }
+        let col = pts.map { SIMD4<Float>(Float($0.r) / 255, Float($0.g) / 255, Float($0.b) / 255, 1) }
+        let idx = (0..<UInt32(pos.count)).map { $0 }
+        let element = SCNGeometryElement(indices: idx, primitiveType: .point)
+        element.pointSize = 0.006
+        element.minimumPointScreenSpaceRadius = 1.5
+        element.maximumPointScreenSpaceRadius = 5
+        let g = SCNGeometry(sources: [GeometryBuilder.vertexSource(pos), GeometryBuilder.colorSource(col)], elements: [element])
+        let m = SCNMaterial()
+        m.diffuse.contents = UIColor.white
+        m.lightingModel = .constant
+        g.materials = [m]
+        return SCNNode(geometry: g)
+    }
+
+    static func crop(folder: URL, lo: SIMD3<Float>, hi: SIMD3<Float>) {
+        let u = url(folder)
+        guard let pts = read(u) else { return }
+        let kept = pts.filter { $0.x >= lo.x && $0.x <= hi.x && $0.y >= lo.y && $0.y <= hi.y && $0.z >= lo.z && $0.z <= hi.z }
+        if kept.count > 1000 { try? write(kept, to: u) } else { try? FileManager.default.removeItem(at: u) }
     }
 }
