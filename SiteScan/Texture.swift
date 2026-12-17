@@ -1,0 +1,274 @@
+import ARKit
+import CoreImage
+import ImageIO
+import SceneKit
+import UIKit
+import simd
+
+/// One sharp camera picture kept while scanning, with where the camera was.
+final class KeyFrame {
+    let transform: simd_float4x4          // camera to world
+    let fx: Float, fy: Float, cx: Float, cy: Float   // in pixels of the stored picture
+    let width: Int, height: Int
+    let jpeg: Data
+    let depth: [Float]
+    let dw: Int, dh: Int
+
+    init(transform: simd_float4x4, fx: Float, fy: Float, cx: Float, cy: Float, width: Int, height: Int,
+         jpeg: Data, depth: [Float], dw: Int, dh: Int) {
+        self.transform = transform
+        self.fx = fx; self.fy = fy; self.cx = cx; self.cy = cy
+        self.width = width; self.height = height
+        self.jpeg = jpeg
+        self.depth = depth; self.dw = dw; self.dh = dh
+    }
+}
+
+/// Collects key frames while recording: a new one when the camera has moved or turned enough.
+final class KeyFrameStore {
+    static let maxFrames = 60
+    private let queue = DispatchQueue(label: "sitescan.keyframes")
+    private let ci = CIContext()
+    private let lock = NSLock()
+    private var frames: [KeyFrame] = []
+    private var reserved = 0
+    private var lastTransform: simd_float4x4?
+    private var lastTime: TimeInterval = 0
+
+    func reset() {
+        queue.sync {
+            lock.lock()
+            frames = []
+            reserved = 0
+            lastTransform = nil
+            lastTime = 0
+            lock.unlock()
+        }
+    }
+
+    func consider(_ frame: ARFrame) {
+        guard case .normal = frame.camera.trackingState else { return }
+        lock.lock()
+        let ok = reserved < KeyFrameStore.maxFrames && frame.timestamp - lastTime > 0.35
+        var moved = true
+        if let last = lastTransform {
+            let a = last.columns.3, b = frame.camera.transform.columns.3
+            let dist = simd_distance(SIMD3<Float>(a.x, a.y, a.z), SIMD3<Float>(b.x, b.y, b.z))
+            let f1 = SIMD3<Float>(last.columns.2.x, last.columns.2.y, last.columns.2.z)
+            let f2 = SIMD3<Float>(frame.camera.transform.columns.2.x, frame.camera.transform.columns.2.y,
+                                  frame.camera.transform.columns.2.z)
+            moved = dist > 0.15 || simd_dot(f1, f2) < 0.94
+        }
+        if ok && moved {
+            reserved += 1
+            lastTime = frame.timestamp
+            lastTransform = frame.camera.transform
+        }
+        let take = ok && moved
+        lock.unlock()
+        guard take else { return }
+
+        let pixel = frame.capturedImage
+        let k = frame.camera.intrinsics
+        let res = frame.camera.imageResolution
+        let transform = frame.camera.transform
+
+        var depth: [Float] = []
+        var dw = 0, dh = 0
+        if let d = frame.sceneDepth?.depthMap {
+            CVPixelBufferLockBaseAddress(d, .readOnly)
+            dw = CVPixelBufferGetWidth(d)
+            dh = CVPixelBufferGetHeight(d)
+            let rowBytes = CVPixelBufferGetBytesPerRow(d)
+            if let base = CVPixelBufferGetBaseAddress(d) {
+                depth.reserveCapacity(dw * dh)
+                for y in 0..<dh {
+                    let row = base.advanced(by: y * rowBytes).assumingMemoryBound(to: Float32.self)
+                    for x in 0..<dw { depth.append(row[x]) }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(d, .readOnly)
+        }
+
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            let s = CGFloat(1024.0 / res.width)
+            let image = CIImage(cvPixelBuffer: pixel).transformed(by: CGAffineTransform(scaleX: s, y: s))
+            let options: [CIImageRepresentationOption: Any] = [
+                CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.8
+            ]
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let jpeg = self.ci.jpegRepresentation(of: image, colorSpace: space, options: options) else {
+                self.lock.lock(); self.reserved -= 1; self.lock.unlock()
+                return
+            }
+            let w = Int(image.extent.width.rounded()), h = Int(image.extent.height.rounded())
+            let f = Float(s)
+            let kf = KeyFrame(transform: transform,
+                              fx: k.columns.0.x * f, fy: k.columns.1.y * f,
+                              cx: k.columns.2.x * f, cy: k.columns.2.y * f,
+                              width: w, height: h, jpeg: jpeg, depth: depth, dw: dw, dh: dh)
+            self.lock.lock()
+            self.frames.append(kf)
+            self.lock.unlock()
+        }
+    }
+
+    func snapshot() -> [KeyFrame] {
+        queue.sync {
+            lock.lock()
+            defer { lock.unlock() }
+            return frames
+        }
+    }
+}
+
+enum Texturer {
+    static let flipKey = "sitescan.texflip"
+
+    /// Gives every triangle the sharpest unobstructed key frame and writes textured.scn plus tex/frame-N.jpg.
+    static func build(positions: [SIMD3<Float>], colors: [SIMD4<Float>], faces: [UInt32],
+                      frames: [KeyFrame], folder: URL) throws {
+        guard !frames.isEmpty, faces.count >= 3 else { return }
+        let triCount = faces.count / 3
+        let inv = frames.map { simd_inverse($0.transform) }
+        let camPos = frames.map { SIMD3<Float>($0.transform.columns.3.x, $0.transform.columns.3.y, $0.transform.columns.3.z) }
+
+        /// Pixel position and distance in front of the camera, or nil when behind it.
+        func project(_ fi: Int, _ p: SIMD3<Float>) -> (u: Float, v: Float, z: Float)? {
+            let c = inv[fi] * SIMD4<Float>(p.x, p.y, p.z, 1)
+            let z = -c.z
+            guard z > 0.1 else { return nil }
+            let f = frames[fi]
+            return (f.fx * c.x / z + f.cx, f.cy - f.fy * c.y / z, z)
+        }
+
+        var perFrame = [[Int]](repeating: [], count: frames.count)
+        var fallback: [Int] = []
+        var uvs = [[(SIMD2<Float>, SIMD2<Float>, SIMD2<Float>)]](repeating: [], count: frames.count)
+
+        for t in 0..<triCount {
+            let a = positions[Int(faces[t * 3])], b = positions[Int(faces[t * 3 + 1])], c = positions[Int(faces[t * 3 + 2])]
+            let centre = (a + b + c) / 3
+            let nRaw = simd_cross(b - a, c - a)
+            let len = simd_length(nRaw)
+            if len < 1e-9 { fallback.append(t); continue }
+            let n = nRaw / len
+
+            var cands: [(Float, Int)] = []
+            for fi in 0..<frames.count {
+                let v = camPos[fi] - centre
+                let d = simd_length(v)
+                guard d > 0.2, d < 4.5 else { continue }
+                let cosA = abs(simd_dot(n, v / d))
+                if cosA > 0.3 { cands.append((cosA / (d + 0.3), fi)) }
+            }
+            cands.sort { $0.0 > $1.0 }
+
+            var chosen = -1
+            var chosenUV: (SIMD2<Float>, SIMD2<Float>, SIMD2<Float>)?
+            for (_, fi) in cands.prefix(6) {
+                let f = frames[fi]
+                guard let pa = project(fi, a), let pb = project(fi, b), let pc = project(fi, c),
+                      let pm = project(fi, centre) else { continue }
+                let w = Float(f.width), h = Float(f.height)
+                let pts = [pa, pb, pc, pm]
+                if pts.contains(where: { $0.u < 2 || $0.v < 2 || $0.u > w - 2 || $0.v > h - 2 }) { continue }
+                if f.dw > 0 && f.depth.count == f.dw * f.dh {
+                    let x = min(f.dw - 1, max(0, Int(pm.u / w * Float(f.dw))))
+                    let y = min(f.dh - 1, max(0, Int(pm.v / h * Float(f.dh))))
+                    let seen = f.depth[y * f.dw + x]
+                    if seen > 0 && abs(seen - pm.z) > 0.10 + 0.04 * pm.z { continue }   // something is in front
+                }
+                chosen = fi
+                chosenUV = (SIMD2(pa.u / w, pa.v / h), SIMD2(pb.u / w, pb.v / h), SIMD2(pc.u / w, pc.v / h))
+                break
+            }
+            if chosen >= 0, let uv = chosenUV {
+                perFrame[chosen].append(t)
+                uvs[chosen].append(uv)
+            } else {
+                fallback.append(t)
+            }
+        }
+
+        let root = SCNNode()
+        let texDir = folder.appendingPathComponent("tex", isDirectory: true)
+        try? FileManager.default.removeItem(at: texDir)
+        try FileManager.default.createDirectory(at: texDir, withIntermediateDirectories: true)
+
+        for fi in 0..<frames.count where !perFrame[fi].isEmpty {
+            var pos: [SIMD3<Float>] = []
+            var tex: [CGPoint] = []
+            pos.reserveCapacity(perFrame[fi].count * 3)
+            for (k, t) in perFrame[fi].enumerated() {
+                for j in 0..<3 { pos.append(positions[Int(faces[t * 3 + j])]) }
+                let uv = uvs[fi][k]
+                for q in [uv.0, uv.1, uv.2] { tex.append(CGPoint(x: CGFloat(q.x), y: CGFloat(q.y))) }
+            }
+            let idx = (0..<UInt32(pos.count)).map { $0 }
+            let geometry = SCNGeometry(sources: [GeometryBuilder.vertexSource(pos), SCNGeometrySource(textureCoordinates: tex)],
+                                       elements: [SCNGeometryElement(indices: idx, primitiveType: .triangles)])
+            let m = SCNMaterial()
+            m.name = "tex\(fi)"
+            m.diffuse.contents = UIColor.white
+            m.lightingModel = .constant
+            m.isDoubleSided = true
+            geometry.materials = [m]
+            root.addChildNode(SCNNode(geometry: geometry))
+            try frames[fi].jpeg.write(to: texDir.appendingPathComponent("frame-\(fi).jpg"), options: .atomic)
+        }
+
+        if !fallback.isEmpty {
+            var f: [UInt32] = []
+            f.reserveCapacity(fallback.count * 3)
+            for t in fallback { f.append(faces[t * 3]); f.append(faces[t * 3 + 1]); f.append(faces[t * 3 + 2]) }
+            if let g = GeometryBuilder.colour(positions: positions, colors: colors, faces: f) {
+                root.addChildNode(SCNNode(geometry: g))
+            }
+        }
+
+        let scene = SCNScene()
+        scene.rootNode.addChildNode(root)
+        let url = folder.appendingPathComponent("textured.scn")
+        try? FileManager.default.removeItem(at: url)
+        if !scene.write(to: url, options: nil, delegate: nil, progressHandler: nil) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// Loads textured.scn and puts the saved pictures on it. Returns nil if there is no texture.
+    static func load(folder: URL) -> SCNNode? {
+        let url = folder.appendingPathComponent("textured.scn")
+        guard FileManager.default.fileExists(atPath: url.path),
+              let scene = try? SCNScene(url: url, options: nil) else { return nil }
+        let flip = UserDefaults.standard.bool(forKey: flipKey)
+        var any = false
+        scene.rootNode.enumerateHierarchy { node, _ in
+            guard let g = node.geometry else { return }
+            for m in g.materials {
+                if let name = m.name, name.hasPrefix("tex"),
+                   let img = UIImage(contentsOfFile: folder.appendingPathComponent("tex/frame-\(name.dropFirst(3)).jpg").path) {
+                    m.diffuse.contents = img
+                    m.diffuse.minificationFilter = .linear
+                    m.diffuse.magnificationFilter = .linear
+                    m.diffuse.mipFilter = .linear
+                    m.diffuse.wrapS = .clamp
+                    m.diffuse.wrapT = .clamp
+                    if flip {
+                        m.diffuse.contentsTransform = SCNMatrix4Mult(SCNMatrix4MakeScale(1, -1, 1),
+                                                                     SCNMatrix4MakeTranslation(0, 1, 0))
+                    }
+                    any = true
+                }
+            }
+        }
+        guard any else { return nil }
+        return scene.rootNode
+    }
+
+    static func remove(from folder: URL) {
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent("textured.scn"))
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent("tex"))
+    }
+}

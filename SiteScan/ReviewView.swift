@@ -42,6 +42,10 @@ struct ReviewView: View {
                         HStack {
                             Button(role: .destructive) { confirmDiscard = true } label: { Text("Discard") }
                                 .buttonStyle(.bordered)
+                            if model.textured {
+                                Button { model.toggleFlip(); model.load(summary) } label: { Image(systemName: "arrow.up.arrow.down") }
+                                    .buttonStyle(.bordered)
+                            }
                             Button { showClean = true } label: { Image(systemName: "crop") }
                                 .buttonStyle(.bordered)
                             Button { showSend = true } label: { Label("Send", systemImage: "paperplane") }

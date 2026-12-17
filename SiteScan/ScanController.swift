@@ -40,6 +40,7 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
 
     // Processing
     private let processor = MeshProcessor()
+    private let keyframes = KeyFrameStore()
     private var pending: [UUID: ARMeshAnchor] = [:]
     private var busy = false
     private var generation = 0
@@ -86,6 +87,7 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
 
     func resetScan() {
         stopTimer()
+        keyframes.reset()
         generation += 1
         pending.removeAll()
         busy = false
@@ -122,6 +124,7 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let now = frame.timestamp
+        if phase == .recording { keyframes.consider(frame) }
         guard phase == .recording, !busy, !pending.isEmpty, now - lastPass > 0.3 else { return }
         lastPass = now
         runPass(frame: frame)
@@ -371,7 +374,8 @@ final class ScanController: NSObject, ObservableObject, ARSessionDelegate {
         saving = true
         let thumbnail = view.snapshot()
         let kindName = kind.rawValue
-        processor.export(lengths: lengths, areas: areas, thumbnail: thumbnail) { [weak self] result in
+        let frames = keyframes.snapshot()
+        processor.export(lengths: lengths, areas: areas, thumbnail: thumbnail, frames: frames) { [weak self] result in
             guard let self = self else { return }
             self.saving = false
             switch result {

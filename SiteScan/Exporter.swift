@@ -23,7 +23,7 @@ enum Exporter {
     /// Merges all chunks into world space and writes the scan folder.
     /// Call on a background queue.
     static func export(chunks: [MeshChunk], lengths: [Float], areas: [Float],
-                       thumbnail: UIImage?) throws -> ExportResult {
+                       thumbnail: UIImage?, frames: [KeyFrame] = []) throws -> ExportResult {
 
         // 1. Merge into world space.
         var positions: [SIMD3<Float>] = []
@@ -84,6 +84,9 @@ enum Exporter {
         let xyzURL = folder.appendingPathComponent("scan.xyz")
         try writeXYZ(positions: positions, colors: colors, to: xyzURL)
         files.append(xyzURL)
+
+        // 5c. Photo texture (best effort: the scan is still fine without it)
+        try? Texturer.build(positions: positions, colors: colors, faces: faces, frames: frames, folder: folder)
 
         // 6. USDZ (best effort; skipped for very large scans to avoid running out of memory)
         if faces.count / 3 <= 400_000,

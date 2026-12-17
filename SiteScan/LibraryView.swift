@@ -130,10 +130,35 @@ final class ViewerModel: ObservableObject {
     @Published var loading = true
     @Published var error: String?
 
+    @Published var textured = false
+
+    func toggleFlip() {
+        let d = UserDefaults.standard
+        d.set(!d.bool(forKey: Texturer.flipKey), forKey: Texturer.flipKey)
+    }
+
     func load(_ summary: ScanSummary) {
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let folder = try ScanStorage.folder(for: summary.id)
+                if let node = Texturer.load(folder: folder) {
+                    var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+                    var hi = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+                    for child in node.childNodes {
+                        let (a, b) = child.boundingBox
+                        lo = simd_min(lo, SIMD3<Float>(a.x, a.y, a.z))
+                        hi = simd_max(hi, SIMD3<Float>(b.x, b.y, b.z))
+                    }
+                    if lo.x <= hi.x {
+                        let scene = ViewerModel.makeScene(content: node, lo: lo, hi: hi)
+                        DispatchQueue.main.async {
+                            self.scene = scene
+                            self.textured = true
+                            self.loading = false
+                        }
+                        return
+                    }
+                }
                 let mesh = try PLYReader.load(url: folder.appendingPathComponent("scan.ply"))
                 guard let geometry = GeometryBuilder.colour(positions: mesh.positions,
                                                             colors: mesh.colors, faces: mesh.faces) else {
@@ -143,6 +168,7 @@ final class ViewerModel: ObservableObject {
                 let scene = ViewerModel.makeScene(geometry: geometry, positions: mesh.positions)
                 DispatchQueue.main.async {
                     self.scene = scene
+                    self.textured = false
                     self.loading = false
                 }
             } catch {
@@ -161,12 +187,16 @@ final class ViewerModel: ObservableObject {
             lo = simd_min(lo, p)
             hi = simd_max(hi, p)
         }
+        return makeScene(content: SCNNode(geometry: geometry), lo: lo, hi: hi)
+    }
+
+    private static func makeScene(content: SCNNode, lo: SIMD3<Float>, hi: SIMD3<Float>) -> SCNScene {
         let centre = (lo + hi) / 2
         let radius = max(0.5, simd_length(hi - lo) / 2)
 
         let scene = SCNScene()
         scene.background.contents = UIColor(white: 0.08, alpha: 1)
-        scene.rootNode.addChildNode(SCNNode(geometry: geometry))
+        scene.rootNode.addChildNode(content)
 
         let camera = SCNCamera()
         camera.zNear = 0.05
@@ -238,6 +268,9 @@ struct ViewerView: View {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 if hasPlan {
                     Button { showPlan = true } label: { Image(systemName: "map") }
+                }
+                if model.textured {
+                    Button { model.toggleFlip(); model.load(summary) } label: { Image(systemName: "arrow.up.arrow.down") }
                 }
                 Button { showClean = true } label: { Image(systemName: "crop") }
                 Button { showSend = true } label: { Image(systemName: "desktopcomputer") }

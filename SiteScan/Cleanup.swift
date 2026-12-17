@@ -84,6 +84,7 @@ enum Cleanup {
                               to: folder.appendingPathComponent("scan.obj"))
         try Exporter.writeXYZ(positions: newPos, colors: newCol, to: folder.appendingPathComponent("scan.xyz"))
         // These two were made from the old, uncropped scan, so they would be wrong now.
+        Texturer.remove(from: folder)
         try? FileManager.default.removeItem(at: folder.appendingPathComponent("scan.usdz"))
         try? FileManager.default.removeItem(at: folder.appendingPathComponent("plan.png"))
 
@@ -155,7 +156,7 @@ struct CleanupView: View {
                         Button("Apply") { apply(bb) }.buttonStyle(.borderedProminent)
                     }
                 }
-                Text("Applying changes the saved scan and removes its floor plan. It cannot be undone.")
+                Text("Applying changes the saved scan and removes its photo texture and floor plan. It cannot be undone.")
                     .font(.caption2).foregroundColor(.secondary)
             }
             .padding(12)

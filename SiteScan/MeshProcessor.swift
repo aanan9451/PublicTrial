@@ -54,12 +54,12 @@ final class MeshProcessor {
     }
 
     /// Exports the whole scan on the processing queue.
-    func export(lengths: [Float], areas: [Float], thumbnail: UIImage?,
+    func export(lengths: [Float], areas: [Float], thumbnail: UIImage?, frames: [KeyFrame] = [],
                 completion: @escaping (Result<ExportResult, Error>) -> Void) {
         queue.async {
             let list = Array(self.chunks.values)
             let result = Result { try Exporter.export(chunks: list, lengths: lengths,
-                                                      areas: areas, thumbnail: thumbnail) }
+                                                      areas: areas, thumbnail: thumbnail, frames: frames) }
             DispatchQueue.main.async { completion(result) }
         }
     }
