@@ -125,70 +125,107 @@ struct LibraryView: View {
 }
 // MARK: Viewer
 
+enum ViewMode {
+    case fine, points, textured, plain
+    var icon: String {
+        switch self {
+        case .fine: return "sparkles"
+        case .points: return "circle.grid.3x3"
+        case .textured: return "photo"
+        case .plain: return "cube"
+        }
+    }
+    var label: String {
+        switch self {
+        case .fine: return "Fine detail"
+        case .points: return "Dense points"
+        case .textured: return "Photo mesh"
+        case .plain: return "Plain mesh"
+        }
+    }
+}
+
 final class ViewerModel: ObservableObject {
     @Published var scene: SCNScene?
     @Published var loading = true
     @Published var error: String?
 
-    @Published var textured = false
-    @Published var hasPoints = false
-    @Published var points = true      // show the dense points when there are some
+    @Published var mode: ViewMode = .fine
+    @Published var available: [ViewMode] = []
+    var textured: Bool { mode == .fine || mode == .textured }
+
+    func cycle() {
+        guard available.count > 1, let i = available.firstIndex(of: mode) else { return }
+        mode = available[(i + 1) % available.count]
+    }
 
     func toggleFlip() {
         let d = UserDefaults.standard
         d.set(!d.bool(forKey: Texturer.flipKey), forKey: Texturer.flipKey)
     }
 
+    private static func bounds(of node: SCNNode) -> (SIMD3<Float>, SIMD3<Float>)? {
+        var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+        var hi = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+        for child in node.childNodes {
+            let (a, b) = child.boundingBox
+            lo = simd_min(lo, SIMD3<Float>(a.x, a.y, a.z))
+            hi = simd_max(hi, SIMD3<Float>(b.x, b.y, b.z))
+        }
+        return lo.x <= hi.x ? (lo, hi) : nil
+    }
+
     func load(_ summary: ScanSummary) {
+        let want = mode
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let folder = try ScanStorage.folder(for: summary.id)
-                let dense = DensePoints.read(DensePoints.url(folder))
-                let wantPoints = self.points
-                DispatchQueue.main.async { self.hasPoints = dense != nil }
-                if wantPoints, let d = dense, let node = DensePoints.node(d) {
-                    var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
-                    var hi = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
-                    for p in d {
-                        lo = simd_min(lo, SIMD3<Float>(p.x, p.y, p.z))
-                        hi = simd_max(hi, SIMD3<Float>(p.x, p.y, p.z))
+                let fm = FileManager.default
+                var avail: [ViewMode] = []
+                if fm.fileExists(atPath: folder.appendingPathComponent("fine.scn").path) { avail.append(.fine) }
+                if fm.fileExists(atPath: DensePoints.url(folder).path) { avail.append(.points) }
+                if fm.fileExists(atPath: folder.appendingPathComponent("textured.scn").path) { avail.append(.textured) }
+                avail.append(.plain)
+                var use = avail.contains(want) ? want : avail[0]
+
+                var scene: SCNScene?
+                if use == .fine || use == .textured {
+                    let file = use == .fine ? "fine.scn" : "textured.scn"
+                    if let node = Texturer.load(folder: folder, file: file), let (lo, hi) = ViewerModel.bounds(of: node) {
+                        scene = ViewerModel.makeScene(content: node, lo: lo, hi: hi)
+                    } else {
+                        use = .plain
                     }
-                    let scene = ViewerModel.makeScene(content: node, lo: lo, hi: hi)
-                    DispatchQueue.main.async {
-                        self.scene = scene
-                        self.textured = false
-                        self.loading = false
-                    }
-                    return
                 }
-                if let node = Texturer.load(folder: folder) {
-                    var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
-                    var hi = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
-                    for child in node.childNodes {
-                        let (a, b) = child.boundingBox
-                        lo = simd_min(lo, SIMD3<Float>(a.x, a.y, a.z))
-                        hi = simd_max(hi, SIMD3<Float>(b.x, b.y, b.z))
-                    }
-                    if lo.x <= hi.x {
-                        let scene = ViewerModel.makeScene(content: node, lo: lo, hi: hi)
-                        DispatchQueue.main.async {
-                            self.scene = scene
-                            self.textured = true
-                            self.loading = false
+                if use == .points {
+                    if let d = DensePoints.read(DensePoints.url(folder)), let node = DensePoints.node(d) {
+                        var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+                        var hi = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+                        for p in d {
+                            lo = simd_min(lo, SIMD3<Float>(p.x, p.y, p.z))
+                            hi = simd_max(hi, SIMD3<Float>(p.x, p.y, p.z))
                         }
-                        return
+                        scene = ViewerModel.makeScene(content: node, lo: lo, hi: hi)
+                    } else {
+                        use = .plain
                     }
                 }
-                let mesh = try PLYReader.load(url: folder.appendingPathComponent("scan.ply"))
-                guard let geometry = GeometryBuilder.colour(positions: mesh.positions,
-                                                            colors: mesh.colors, faces: mesh.faces) else {
-                    throw NSError(domain: "SiteScan", code: 4,
-                                  userInfo: [NSLocalizedDescriptionKey: "Could not build the model"])
+                if scene == nil {
+                    let mesh = try PLYReader.load(url: folder.appendingPathComponent("scan.ply"))
+                    guard let geometry = GeometryBuilder.colour(positions: mesh.positions,
+                                                                colors: mesh.colors, faces: mesh.faces) else {
+                        throw NSError(domain: "SiteScan", code: 4,
+                                      userInfo: [NSLocalizedDescriptionKey: "Could not build the model"])
+                    }
+                    scene = ViewerModel.makeScene(geometry: geometry, positions: mesh.positions)
+                    use = .plain
                 }
-                let scene = ViewerModel.makeScene(geometry: geometry, positions: mesh.positions)
+                let result = scene
+                let shown = use
                 DispatchQueue.main.async {
-                    self.scene = scene
-                    self.textured = false
+                    self.available = avail
+                    self.mode = shown
+                    self.scene = result
                     self.loading = false
                 }
             } catch {
@@ -289,8 +326,8 @@ struct ViewerView: View {
                 if hasPlan {
                     Button { showPlan = true } label: { Image(systemName: "map") }
                 }
-                if model.hasPoints {
-                    Button { model.points.toggle(); model.load(summary) } label: { Image(systemName: model.points ? "cube" : "circle.grid.3x3") }
+                if model.available.count > 1 {
+                    Button { model.cycle(); model.load(summary) } label: { Image(systemName: model.mode.icon) }
                 }
                 if model.textured {
                     Button { model.toggleFlip(); model.load(summary) } label: { Image(systemName: "arrow.up.arrow.down") }

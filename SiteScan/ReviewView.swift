@@ -35,15 +35,15 @@ struct ReviewView: View {
                                     stats.floorArea, stats.width, stats.depth, stats.height,
                                     stats.triangles.formatted()))
                             .font(.footnote)
-                        Text(model.hasPoints ? "Dense points shown. Tap the cube button for the mesh. Already saved." : "Drag to turn, pinch to zoom. The scan is already saved.")
+                        Text("\(model.mode.label). Drag to turn, pinch to zoom. Already saved.")
                             .font(.caption).foregroundColor(.secondary)
                         TextField("Name", text: $name)
                             .textFieldStyle(.roundedBorder)
                         HStack {
                             Button(role: .destructive) { confirmDiscard = true } label: { Text("Discard") }
                                 .buttonStyle(.bordered)
-                            if model.hasPoints {
-                                Button { model.points.toggle(); model.load(summary) } label: { Image(systemName: model.points ? "cube" : "circle.grid.3x3") }
+                            if model.available.count > 1 {
+                                Button { model.cycle(); model.load(summary) } label: { Image(systemName: model.mode.icon) }
                                     .buttonStyle(.bordered)
                             }
                             if model.textured {

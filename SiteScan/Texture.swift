@@ -253,8 +253,8 @@ enum Texturer {
     }
 
     /// Loads textured.scn and puts the saved pictures on it. Returns nil if there is no texture.
-    static func load(folder: URL) -> SCNNode? {
-        let url = folder.appendingPathComponent("textured.scn")
+    static func load(folder: URL, file: String = "textured.scn") -> SCNNode? {
+        let url = folder.appendingPathComponent(file)
         guard FileManager.default.fileExists(atPath: url.path),
               let scene = try? SCNScene(url: url, options: nil) else { return nil }
         let flip = UserDefaults.standard.bool(forKey: flipKey)
@@ -284,6 +284,7 @@ enum Texturer {
 
     static func remove(from folder: URL) {
         try? FileManager.default.removeItem(at: folder.appendingPathComponent("textured.scn"))
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent("fine.scn"))
         try? FileManager.default.removeItem(at: folder.appendingPathComponent("tex"))
     }
 }
@@ -392,5 +393,84 @@ enum DensePoints {
         guard let pts = read(u) else { return }
         let kept = pts.filter { $0.x >= lo.x && $0.x <= hi.x && $0.y >= lo.y && $0.y <= hi.y && $0.z >= lo.z && $0.z <= hi.z }
         if kept.count > 1000 { try? write(kept, to: u) } else { try? FileManager.default.removeItem(at: u) }
+    }
+}
+
+/// A fine mesh made straight from each key frame's LiDAR depth grid (a vertex every few millimetres),
+/// with that frame's photo as its texture. Surface already covered by an earlier frame is skipped,
+/// so the frames add up like layers without piling on top of each other.
+enum DepthMesh {
+    static let maxTriangles = 800_000
+    static let voxel: Float = 0.008
+
+    static func build(frames: [KeyFrame], folder: URL) throws {
+        var seen = Set<Int64>()
+        var total = 0
+        let root = SCNNode()
+        let texDir = folder.appendingPathComponent("tex", isDirectory: true)
+        try FileManager.default.createDirectory(at: texDir, withIntermediateDirectories: true)
+
+        for (fi, f) in frames.enumerated() where f.dw > 1 && f.depth.count == f.dw * f.dh {
+            if total >= maxTriangles { break }
+            var pos: [SIMD3<Float>] = []
+            var tex: [CGPoint] = []
+
+            func world(_ x: Int, _ y: Int) -> SIMD3<Float> {
+                let z = f.depth[y * f.dw + x]
+                let u = (Float(x) + 0.5) / Float(f.dw) * Float(f.width)
+                let v = (Float(y) + 0.5) / Float(f.dh) * Float(f.height)
+                let w = f.transform * SIMD4<Float>((u - f.cx) / f.fx * z, -(v - f.cy) / f.fy * z, -z, 1)
+                return SIMD3<Float>(w.x, w.y, w.z)
+            }
+            func uv(_ x: Int, _ y: Int) -> CGPoint {
+                CGPoint(x: CGFloat((Float(x) + 0.5) / Float(f.dw)), y: CGFloat((Float(y) + 0.5) / Float(f.dh)))
+            }
+            func good(_ x: Int, _ y: Int) -> Bool {
+                let i = y * f.dw + x
+                let z = f.depth[i]
+                if !(z > 0.2 && z < 3.5) { return false }
+                return f.conf.count != f.depth.count || f.conf[i] >= 1
+            }
+
+            for y in 0..<(f.dh - 1) {
+                for x in 0..<(f.dw - 1) {
+                    if total >= maxTriangles { break }
+                    guard good(x, y), good(x + 1, y), good(x, y + 1), good(x + 1, y + 1) else { continue }
+                    let z00 = f.depth[y * f.dw + x], z10 = f.depth[y * f.dw + x + 1]
+                    let z01 = f.depth[(y + 1) * f.dw + x], z11 = f.depth[(y + 1) * f.dw + x + 1]
+                    let zmin = min(min(z00, z10), min(z01, z11)), zmax = max(max(z00, z10), max(z01, z11))
+                    if zmax - zmin > 0.015 + 0.03 * zmin { continue }          // a jump in depth: an edge, not a surface
+                    let p00 = world(x, y), p10 = world(x + 1, y), p01 = world(x, y + 1), p11 = world(x + 1, y + 1)
+                    let c = (p00 + p10 + p01 + p11) / 4
+                    let key = (Int64(floor(c.x / voxel)) &* 73_856_093) ^ (Int64(floor(c.y / voxel)) &* 19_349_663)
+                        ^ (Int64(floor(c.z / voxel)) &* 83_492_791)
+                    if !seen.insert(key).inserted { continue }
+                    pos.append(contentsOf: [p00, p10, p01, p10, p11, p01])
+                    tex.append(contentsOf: [uv(x, y), uv(x + 1, y), uv(x, y + 1), uv(x + 1, y), uv(x + 1, y + 1), uv(x, y + 1)])
+                    total += 2
+                }
+            }
+            if pos.isEmpty { continue }
+            let idx = (0..<UInt32(pos.count)).map { $0 }
+            let g = SCNGeometry(sources: [GeometryBuilder.vertexSource(pos), SCNGeometrySource(textureCoordinates: tex)],
+                                elements: [SCNGeometryElement(indices: idx, primitiveType: .triangles)])
+            let m = SCNMaterial()
+            m.name = "tex\(fi)"
+            m.diffuse.contents = UIColor.white
+            m.lightingModel = .constant
+            m.isDoubleSided = true
+            g.materials = [m]
+            root.addChildNode(SCNNode(geometry: g))
+            let jpg = texDir.appendingPathComponent("frame-\(fi).jpg")
+            if !FileManager.default.fileExists(atPath: jpg.path) { try f.jpeg.write(to: jpg, options: .atomic) }
+        }
+        guard total > 1000 else { return }
+        let scene = SCNScene()
+        scene.rootNode.addChildNode(root)
+        let url = folder.appendingPathComponent("fine.scn")
+        try? FileManager.default.removeItem(at: url)
+        if !scene.write(to: url, options: nil, delegate: nil, progressHandler: nil) {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 }

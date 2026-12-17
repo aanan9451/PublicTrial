@@ -89,6 +89,7 @@ enum Exporter {
         try? Texturer.build(positions: positions, colors: colors, faces: faces, frames: frames, folder: folder)
 
         try? DensePoints.build(frames: frames, folder: folder)
+        try? DepthMesh.build(frames: frames, folder: folder)
 
         // 6. USDZ (best effort; skipped for very large scans to avoid running out of memory)
         if faces.count / 3 <= 400_000,
